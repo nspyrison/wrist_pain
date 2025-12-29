@@ -1,0 +1,281 @@
+---
+title: "Wrist Pain Analysis"
+subtitle: "Time Series Forecasting with ARIMA(2,d,q)"
+author: "Your Name"
+date: last-modified
+format:
+  html:
+    theme: cosmo
+    toc: true
+    code-fold: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+editor_options: 
+  chunk_output_type: console
+---
+
+# Data Exploration and Preprocessing
+
+## The data 
+In this section, we load the raw wrist pain data, convert it into a `tsibble`
+
+```{r}
+library(fpp3)
+library(tidyverse)
+library(urca) ## needed for feature decomp
+library(DT)
+library(patchwork)
+set.seed(42)
+theme_set(theme_bw())
+
+# Load data
+raw_data <- read_csv("./data/wrist_pain_data.csv")
+
+# Convert to tsibble
+wrist_ts <- raw_data %>%
+  mutate(date = as_date(date)) %>%
+  as_tsibble(index = date)
+wrist_ts %>% DT::datatable()
+```
+
+
+## Initial Visualization
+Now we'll visualize the series to identify trends or non-stationarity.
+
+```{r}
+# Autoplot wrist pain
+g1 <- wrist_ts %>%
+  autoplot(wrist_pain) +
+  labs(title = "Daily Wrist Pain Levels",
+       y = "Pain Score [0-10most]",
+       x = "Date")
+
+# Autoplot sleep quality
+g2 <- wrist_ts %>%
+  autoplot(sleep_quality) +
+  labs(title = "Daily Sleep Quality",
+       y = "Sleep Score [0-10best]",
+       x = "Date")
+g1 + g2
+```
+
+# Predicting Wrist Pain
+This is the simpler of the two cases. it is rather stationary with presumably little variable attribution. After this we will echo the analysis on Sleep Quality, which is more variable, though presumably not great variable attribution either.
+
+## Stationarity and Differencing
+We use the KPSS test to determine if differencing ($d$) is required to make the series stationary.
+
+```{r}
+#| label: stationarity
+wrist_ts %>% features(wrist_pain, unitroot_kpss)
+```
+
+In the KPSS test, the null hypothesis ($H_0$) is that the data is stationary. The p-value is 0.0346, <.05. We reject the null hypothesis, suggesting the data is non-stationary and requires at least one round of differencing ($d=1$).
+
+
+## ARIMA fits
+Following the FPP3 workflow, we use the fable package to specify an ARIMA model. We will specifically examine an $ARIMA(p=2, d=1, q=0:2)$ structure to capture the momentum of pain flare-ups.
+
+```{r}
+#| label: model-fit
+# Fit ARIMA models
+# Using ranges (0:2) instead of fixed numbers prevents the stability error
+fit <- wrist_ts %>%
+  model(
+    arima_auto = ARIMA(wrist_pain),
+    arima_21q = ARIMA(wrist_pain ~ pdq(2, 1, 0:2))
+  )
+print(fit, width = 999)
+
+# Display model coefficients for the best fitting models
+glance(fit) %>% DT::datatable()
+
+# Check Residuals to ensure they are white noise
+fit %>%
+  select(arima_21q) %>%
+  gg_tsresiduals()
+```
+
+Note that the auto model thought `pdq(1,0,0)` is sufficient, while my natural course landed on `pdq(2,1,0:2)` Model metrics look similar, with the auto model slightly preferred across all metrics.
+
+Good. both sides of acf, unimodal residuals. How does this compare with auto-arima?
+
+```{r}
+fit %>%
+  select(arima_auto) %>%
+  gg_tsresiduals()
+```
+
+The auto arima model appears to be marginally better predicting wrist pain. Let's check characteristic roots, evaluating for stability. Ideally roots are in the unit circle; looks fine. Then on to the forecast!
+
+```{r}
+# Plot the characteristic roots to check for stability
+# Roots should be inside the unit circle
+fit %>%
+  #select(arima_21q) %>%
+  gg_arma() +
+  facet_wrap(vars(.model), nrow = 1) # Ensure horizontally faceting
+
+# Generate and plot a 14-day forecast
+fit %>%
+  forecast(h = "14 days") %>%
+  autoplot(wrist_ts) +
+  labs(title = "Wrist Pain Forecast: Next 14 Days",
+       subtitle = "Model: ARIMA(2,d,q)",
+       y = "Predicted Pain Level")
+```
+
+From `gg_tsresiduals` the auto-arima model looks marginally better, but looking at even moderate forecasts, say $h=5$, the auto-model provides a far narrower forecast.
+
+I am happy with the modeling, procedure and a process. However, the model wasn't useful, as it provide no new insight or feature importance in the pain levels naive mean or subjective thinking from data collection resulted in the same conclusions.
+
+*Woah, woah, woah.* Hang on a minute. So these models are auto-regressive in that they only use date and the history of wrist pain, and auto-correlation to predict future values. I am really looking for a feature importance, which we haven't even build a model containing yet!
+
+Apparently there is an ARIMAX model that extends ARIMA model including eXogenous variables that is both similar to ARIMA and may provide variable importance. Let's try that before repeating the process for sleep quality.
+
+## ARIMAX fits
+
+```{r}
+# Let's keep the same to ARIMA models, use naive ARIMAX models (naive in the sense of all predictor). Then post-hoc I'll select the 3 best performing predictors to avoid overfitting (rule of thumb: 1 predictor per 10 observations)
+naive_form <- formula(
+  wrist_pain ~ sleep_quality + wrist_exercises + back_exercises +
+    wrist_braces + ibprofen + lidocaine + games + general_use + wfh + 
+    icing + comments_scoring)
+naive_pdq_form <- formula(
+  wrist_pain ~ sleep_quality + wrist_exercises + back_exercises +
+    wrist_braces + ibprofen + lidocaine + games + general_use + wfh + 
+    icing + comments_scoring + pdq(2, 1, 0:2))
+fit <- wrist_ts %>%
+  model(
+    arima_auto = ARIMA(wrist_pain),
+    arima_21q = ARIMA(wrist_pain ~ pdq(2, 1, 0:2)),
+    arimax_naive_auto = ARIMA(naive_form),
+    arimax_naive_21q = ARIMA(naive_pdq_form)
+  )
+## Cleanup fit for datatable (doesn't like nested tibbles?)
+fit %>% print(width = 999)
+
+# Compare performance (Look for lower AICc)
+glance(fit) %>% DT::datatable()
+```
+
+It we look closely we got no error stopping us, while `arimax_naive_auto` reports error, it appears to have valid metrics. This is concerning! However, `arimax_naive_auto` is in the middle of sigma2 (~variance of the residuals), and is the highest (best) log likelihood!
+
+```{r}
+fit %>%
+  select(arimax_naive_auto) %>%
+  gg_tsresiduals()
+```
+
+Looking only at the `arimax_naive_auto` model, the acf and residuals are more concerning than the previous two models. Note that AICc is much higher though reflecting sizably more complex for slightly improved performance. Note that `arimax_naive_auto` doesn't print on the unit circle when `gg_arma` is called.
+
+## ARIMAX Variable Importance
+Really we want to know the relative impact of the variables, first we need to extract coefficents and then apply t-test which will standardize the scale.
+
+```{r}
+# Extract coefficients and calculate importance
+importance_df <- fit %>%
+  # Select your ARIMAX model (naive or manual)
+  select(arimax_naive_auto) %>%
+  tidy() %>%
+  # # Remove the ARIMA-specific terms (AR/MA/Intercept) to focus on lifestyle features
+  ## did filtered nothing
+  # filter(!term %in% c("ar1", "ar2", "ma1", "ma2", "constant", "drift")) %>%
+  mutate(
+    # Use absolute t-statistic as a proxy for 'Importance'
+    importance = abs(statistic),
+    # Determine if the habit helps or hurts
+    impact = if_else(estimate > 0, "Increases Pain", "Decreases Pain")
+  ) %>%
+  arrange(desc(importance))
+
+# Print the importance tibble
+importance_df %>% DT::datatable()
+```
+
+```{r}
+g1 <- ggplot(importance_df, aes(x = reorder(term, importance), y = statistic, fill = impact)) +
+  geom_col() +
+  coord_flip() +
+  scale_fill_manual(values = c("Increases Pain" = "#d95f02", "Decreases Pain" = "#1b9e77")) +
+  labs(
+    title = "Variable Importance",
+    subtitle = "Ranked by absolute t-statistic from ARIMAX(2,1,q=0:2) model",
+    x = "Feature",
+    y = "Importance (t-statistic)",
+    fill = "Effect on Pain"
+  ) +
+  theme_bw() +
+  theme(legend.position = "bottom")
+
+g2 <- ggplot(importance_df, aes(x = reorder(term, importance), y = p.value, fill = impact)) +
+  geom_col() +
+  # Use hline because p.value is mapped to 'y'
+  geom_hline(yintercept = 0.05, linetype = "dashed", color = "black", size = 1) +
+  coord_flip() +
+  scale_fill_manual(values = c("Increases Pain" = "#d95f02", "Decreases Pain" = "#1b9e77")) +
+  labs(
+    title = "Variable p.value",
+    subtitle = "Ranked by absolute t-statistic from ARIMAX(2,1,q=0:2) model",
+    x = "Feature",
+    y = "Importance (t-statistic)",
+    fill = "Effect on Pain"
+  ) +
+  theme_bw() +
+  theme(legend.position = "bottom")
+g1 + g2
+```
+
+There are a couple of interesting takeaways here that really beg for domain knowledge. For instance:
+
+- I have a statistically significant non-zero baseline of wrist pain; no surprise.
+- Taking ibuprofen appears to increase wrist pain on the surface, while th causal arrow is the other way around; ibuprofen is consumed when wrist pain is experienced.
+- Sleep quality moves inversely with wrist pain; this makes sense more pain may disrupt sleep. Although, subjectively I figure there would have been little correlation as sleep was regularly disrupted by an array of exogenous variables during data collection, when it is in fact still significant.
+- Subjective evaluation of erogenous variables noted in comments comes next. This is surprising and doesn't bode well for the other variables. any thing below this is also insignificant (with this volume of data).
+- Back exercises and icing were not done early in data collect and reflect a growing increase in wrist pain over time more than capture true signal. *A reminder that know the data collection and nuiance is important for interpretation.*
+- Interestingly, gaming is insignificant and general use (insignificant) actually *deceases* pain. This interpretation is slightly at odd with the scenario case we looked at above.
+
+## ARIMAX Scenario Predictions
+We run into a roadblock when we ask for an $h=14$ forecast as the ARIMAX model has no, values to use for the exogenous variables. A more through approach maybe to fit an auto-ARIMA model to each and use the point-predicted values. Here, we'll use a different, 'scenario'-based approach and say for a hypothetical week select some values and let's vary gaming and see if it impacts wrist pain forecasts differently.
+
+```{r}
+# Create X values for the future data Scenarios
+nogames_scenario <- new_data(wrist_ts, n = 14) %>%
+  mutate(
+    # Assumes all X vars at a consistent, good/plausible value
+    sleep_quality = 6,
+    wrist_exercises = 2,
+    back_exercises = 2,
+    wrist_braces = 1,
+    ibprofen = 3,
+    lidocaine = 2,
+    games = 0,            # "no gaming" scenario
+    general_use = 2,
+    icing = 1,
+    wfh = 1,
+    comments_scoring = 1
+  )
+highgames_scenario <- nogames_scenario %>%
+  mutate(
+    # Assumes all X vars at a consistent, good/plausible value
+    games = 4            # "high gaming" scenario
+  )
+
+# Pass scenarios into the forecast function
+g1 <- fit %>%
+  ##h=14 is specified in the scenario.
+  forecast(new_data = nogames_scenario) %>%
+  autoplot(wrist_ts) +
+  labs(title = "'No Gaming' Scenario") +
+  theme(legend.position = "off")
+g2 <- fit %>%
+  ##h=14 is specified in the scenario.
+  forecast(new_data = highgames_scenario) %>%
+  autoplot(wrist_ts) +
+  labs(title = "'High Gaming' Scenario") +
+  theme(legend.position = "bottom")
+g1 + g2
+```
+
